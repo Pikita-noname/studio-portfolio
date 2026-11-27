@@ -1,0 +1,190 @@
+name: Cloudflare Pages CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - portfolio-cloudflare.zip
+      - .github/workflows/ci.yml
+      - build.mjs
+      - check.mjs
+      - package-cloudflare.py
+      - content/**
+      - dist/**
+  pull_request:
+    branches: [main]
+    paths:
+      - portfolio-cloudflare.zip
+      - .github/workflows/ci.yml
+      - build.mjs
+      - check.mjs
+      - package-cloudflare.py
+      - content/**
+      - dist/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate and deploy STUDIO
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PAGES_PROJECT: web-san
+      PAGES_ORIGIN: https://web-san.pages.dev
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build and check the site when source is available
+        if: ${{ hashFiles('build.mjs') != '' }}
+        run: |
+          node build.mjs
+          node check.mjs
+          python3 package-cloudflare.py --site-url "$PAGES_ORIGIN"
+      - name: Validate the Cloudflare release
+        run: |
+          python3 - <<'PYTHON'
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+          from posixpath import dirname, join, normpath
+          import os
+          import sys
+          from urllib.parse import unquote, urlsplit
+          from xml.etree import ElementTree
+          from zipfile import ZipFile
+
+
+          class Page(HTMLParser):
+              def __init__(self, html):
+                  super().__init__()
+                  self.ids = set()
+                  self.links = []
+                  self.canonical = None
+                  self.feed(html)
+                  self.close()
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if attrs.get("id"):
+                      self.ids.add(attrs["id"])
+                  self.links.extend(attrs[attr] for attr in ("href", "src") if attrs.get(attr))
+                  if tag == "link" and attrs.get("rel") == "canonical":
+                      self.canonical = attrs["href"]
+
+
+          origin = os.environ["PAGES_ORIGIN"]
+          with ZipFile("portfolio-cloudflare.zip") as bundle:
+              damaged = bundle.testzip()
+              if damaged:
+                  sys.exit(f"Corrupt archive entry: {damaged}")
+              names = [entry.filename for entry in bundle.infolist() if not entry.is_dir()]
+              paths = set(names)
+              if len(paths) != len(names) or any(
+                  path.startswith("/") or "\\" in path or ".." in PurePosixPath(path).parts for path in paths
+              ):
+                  sys.exit("Invalid archive paths.")
+              required = {"index.html", "cases/index.html", "404.html", "robots.txt", "sitemap.xml", "_redirects"}
+              if missing := required - paths:
+                  sys.exit("Missing release files: " + ", ".join(sorted(missing)))
+              pages = {path: Page(bundle.read(path).decode("utf-8")) for path in sorted(paths) if path.endswith(".html")}
+              cases = {path for path in pages if path.startswith("cases/") and path.count("/") == 2}
+              if not cases:
+                  sys.exit("Missing case pages.")
+              sitemap = ElementTree.fromstring(bundle.read("sitemap.xml"))
+              public_urls = {origin + "/" + path.removesuffix("index.html") for path in cases | {"index.html", "cases/index.html"}}
+              if {entry.text for entry in sitemap.findall(".//{*}loc")} != public_urls:
+                  sys.exit("Sitemap URLs do not match the release.")
+              if f"Sitemap: {origin}/sitemap.xml" not in bundle.read("robots.txt").decode("utf-8"):
+                  sys.exit("Missing sitemap in robots.txt.")
+              for path in cases | {"index.html", "cases/index.html"}:
+                  if pages[path].canonical != origin + "/" + path.removesuffix("index.html"):
+                      sys.exit(f"Wrong canonical URL in {path}.")
+
+              errors = []
+              checked = 0
+              for path, page in pages.items():
+                  for link in page.links:
+                      url = urlsplit(link)
+                      if url.scheme or url.netloc:
+                          continue
+                      relative = unquote(url.path)
+                      if not relative:
+                          target = path
+                      else:
+                          target = relative.lstrip("/") if relative.startswith("/") else join(dirname(path), relative)
+                          target = normpath(target)
+                          if target not in paths:
+                              target = join(target, "index.html").removeprefix("./")
+                      if target not in paths:
+                          errors.append(f"{path}: missing target {link}")
+                      elif url.fragment and target in pages and unquote(url.fragment) not in pages[target].ids:
+                          errors.append(f"{path}: missing anchor {link}")
+                      checked += 1
+              if errors:
+                  sys.exit("\n".join(errors))
+              bundle.extractall("_site")
+              print(f"Checked {len(pages)} pages and {checked} local links and assets.")
+
+          PYTHON
+      - name: Find the Cloudflare Pages production branch
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: pages
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::error::Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in GitHub Actions secrets."
+            exit 1
+          fi
+
+          project_json="$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT")"
+          printf '%s' "$project_json" | python3 -c '
+          import json, os, sys
+          response = json.load(sys.stdin)
+          project = response.get("result") or {}
+          branch = project.get("production_branch")
+          if not response.get("success") or project.get("subdomain") != os.environ["PAGES_ORIGIN"].removeprefix("https://"):
+              sys.exit("Cloudflare returned the wrong Pages project.")
+          if not isinstance(branch, str) or not branch or len(branch.splitlines()) != 1 or "\n" in branch or "\r" in branch:
+              sys.exit("Cloudflare returned no valid production branch.")
+          print(f"branch={branch}")
+          ' >> "$GITHUB_OUTPUT"
+      - name: Deploy to Cloudflare Pages
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PAGES_BRANCH: ${{ steps.pages.outputs.branch }}
+        run: npx --yes wrangler@4 pages deploy _site --project-name "$PAGES_PROJECT" --branch "$PAGES_BRANCH"
+      - name: Verify the production release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          for entry in index.html cases/index.html sitemap.xml; do
+            route="/${entry%index.html}"
+            for attempt in {1..8}; do
+              if curl -fsS "$PAGES_ORIGIN$route?release=$GITHUB_SHA" -o "$RUNNER_TEMP/pages-response" &&
+                cmp -s "_site/$entry" "$RUNNER_TEMP/pages-response"; then
+                echo "Production matches $entry"
+                break
+              fi
+              if [[ "$attempt" == 8 ]]; then
+                echo "::error::Production did not return the deployed $entry"
+                exit 1
+              fi
+              sleep 5
+            done
+          done
+
